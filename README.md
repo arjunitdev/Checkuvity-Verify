@@ -8,8 +8,6 @@
 <p align="center">
   <a href="#how-it-works">How it works</a>
   &nbsp;·&nbsp;
-  <a href="docs/system-design.md">System design</a>
-  &nbsp;·&nbsp;
   <a href="https://github.com/arjunitdev/Checkuvity">Checkuvity</a>
 </p>
 
@@ -66,26 +64,73 @@ Checkuvity is the signing side. This repo is the checking side.
 
 ## How it works
 
-The whole service is one Flask app. When a zip comes in, six small steps run in order:
+The whole service is one Flask app. Python does the checking: the signature, the hashes
+and the score are plain code you can read. Two AI agents do the explaining: the Analyzer
+says what the result means, and the Reporter suggests three next steps. They never change
+the score.
 
 ```mermaid
 flowchart LR
-    Z[bundle.zip] --> B[Unzip]
-    B --> R[Save row<br/>in Supabase]
-    R --> S[Check the<br/>signature]
-    S --> A[Score it<br/>agents]
-    A --> F[Settle score<br/>and status]
-    F --> E[Email if<br/>not secure]
+    U([You]) --> W[Upload page<br/>web/]
+    W -->|POST /upload| API[Flask API<br/>api/]
+    API --> P[Upload pipeline<br/>upload/]
+    P -->|save row| DB[(Supabase)]
+    P -->|score it| A[Agent service<br/>agents/]
+    A -->|trusted key?| DB
+    A -->|explain + advise| LLM[[OpenAI<br/>optional]]
+    P -->|not secure?| M[[Email alert<br/>optional]]
 ```
 
-- **Python does the checking.** Signature, hashes and score are plain code you can read.
-- **Two AI agents do the explaining.** The Analyzer says what the result means in two or
-  three sentences. The Reporter suggests three next steps. They never change the score.
-- **Everything outside the app is optional** except Supabase. No OpenAI key means
-  rule-based scoring. No SMTP settings means no emails.
+| Piece | What it owns |
+|---|---|
+| `web/` | One upload form, served by Flask at `/`. |
+| `api/` | Five routes. Each one checks its inputs and hands off. |
+| `upload/` | The upload, one module per step. No Flask inside, so tests can run it. |
+| `services.py` | Supabase, agent, storage and email clients, built once at startup. |
+| `agents/` | The trust score, plus the two agents that explain it. |
+| Supabase | `files` (one row per upload), `security_verifications` (every score), `trusted_public_keys` (keys you've marked). The tables come from Checkuvity's `supabase/` folder. |
 
-The [system design](docs/system-design.md) has the full picture: every component, one
-upload traced end to end, and why each piece is built the way it is.
+### One upload, start to finish
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor You
+    participant P as Upload pipeline
+    participant DB as Supabase
+    participant A as Agent service
+    participant AI as Analyzer + Reporter
+
+    You->>P: POST /api/verification/upload (bundle.zip)
+    P->>P: Unzip: file, .sig, public_key.pem
+    P->>DB: Save or update the files row
+    P->>P: Check the RSA signature
+    P->>A: Score it (120 s limit)
+    A->>DB: Is this key trusted?
+    A->>A: Hash check, score from 100 down
+    A->>AI: What does this mean? What should they do?
+    AI-->>A: A short read and three tips
+    A->>DB: Store the result
+    A-->>P: Assessment
+    P->>P: Status follows score, email if not secure
+    P-->>You: Score, status, details, tips
+```
+
+### Why it's built this way
+
+- **Python decides, the AI explains.** A model can't talk a tampered file into a good score.
+- **Start at 100 and subtract.** Every lost point traces back to one named problem, so a
+  score is easy to explain and easy to argue with.
+- **Only Supabase is required.** No OpenAI key means rule-based scoring. No SMTP settings
+  means no emails. If Supabase or the agent fail on a cold start, the app still boots,
+  `/health` says what's down, and the next upload tries again.
+- **We check the signature ourselves first.** Four common RSA schemes get tried before the
+  agent runs, so a slow or missing agent never hides whether the signature holds.
+- **The agent gets 120 seconds, then we answer anyway.** It runs in a thread. If it runs
+  long, you get a "processing" result instead of a hung request.
+- **A plain HTTP retry for flaky connections.** Serverless hosts sometimes break the
+  Supabase client's connection pool, so connection errors get one retry over REST.
+- **One step per file.** `upload/pipeline.py` reads top to bottom like the diagram above.
 
 ## The score
 
@@ -159,7 +204,6 @@ checkuvity-verify/
 │   └── notify.py             alert emails
 ├── web/                      the upload page
 ├── tests/                    offline tests, no keys needed
-├── docs/system-design.md
 ├── scripts/start.ps1         Windows helper that checks your settings first
 ├── wsgi.py                   Vercel entry point
 └── .env.example              every setting the service reads

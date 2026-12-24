@@ -19,7 +19,6 @@ run_server.py
 *.bat
 
 tests/
-docs/
 scripts/
 .env.example
 requirements-dev.txt
